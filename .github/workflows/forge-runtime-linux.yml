@@ -79,7 +79,15 @@ jobs:
           body = path.read_text()
           old = "'--with-jobs=4'"
           assert body.count(old) == 1
-          path.write_text(body.replace(old, "'--with-jobs=2'"))
+          body = body.replace(old, "'--with-jobs=2'")
+          # On Linux JDK17's configure looks for cc/g++ even for a clang
+          # cross-build. Set the independent host C/C++ tools explicitly.
+          # Keep the target CC/CXX and SDK sysroot unchanged.
+          configure_anchor = "        with (output / 'configure.log').open('w') as log:"
+          assert body.count(configure_anchor) == 1
+          host_tools = ("        command += ['BUILD_CC=' + str(tool(llvm, 'clang')),\n"
+                        "                    'BUILD_CXX=' + str(tool(llvm, 'clang++'))]\n")
+          path.write_text(body.replace(configure_anchor, host_tools + configure_anchor))
           PY
 
       - name: Prepare Linux compiler tools from signed package repositories
@@ -111,6 +119,11 @@ jobs:
           for t in llvm-config llvm-ar llvm-nm llvm-strip llvm-objcopy llvm-objdump llvm-readelf clang clang++ ld.lld; do
             test -x "$LLVM_HOME/bin/$t"
           done
+          # Compile and run tiny native host helpers; NOT PS5 executables.
+          printf '%s\n' '#include <stdio.h>' 'int main(void) { puts("Linux host C works"); return 0; }' | "$LLVM_HOME/bin/clang" -x c - -o "$RUNNER_TEMP/forge-host-c"
+          "$RUNNER_TEMP/forge-host-c"
+          printf '%s\n' '#include <iostream>' 'int main() { std::cout << "Linux host C++ works" << std::endl; }' | "$LLVM_HOME/bin/clang++" -x c++ - -o "$RUNNER_TEMP/forge-host-cxx"
+          "$RUNNER_TEMP/forge-host-cxx"
           gmake --version
           df -h .
 
