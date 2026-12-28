@@ -152,7 +152,8 @@ jobs:
         run: |
           set -euo pipefail
           git init .tools/native-app
-          git -C .tools/native-app remote add origin https://github.com/blackbearreloaded/ps5-native-app-boilerplate.git
+          # Original upstream is unavailable; use a public mirror containing the identical pinned commit.
+          git -C .tools/native-app remote add origin https://github.com/leolobato/ps5-native-app-boilerplate.git
           git -C .tools/native-app fetch --depth 1 origin e79502f4ce3c278e41c172fe14b6ffe5164b29d3
           git -C .tools/native-app checkout --detach FETCH_HEAD
           test "$(git -C .tools/native-app rev-parse HEAD)" = e79502f4ce3c278e41c172fe14b6ffe5164b29d3
