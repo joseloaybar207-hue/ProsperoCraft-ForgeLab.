@@ -1,0 +1,164 @@
+# Independent source-only build experiment; not the official ProsperoCraft.
+# Upstream GPL-3.0-or-later code and bundled notices apply.
+# Patched module selection only; no PS5 writes or Minecraft files.
+# Experimental Linux host: upstream's validated build host is macOS.
+# Signed LLVM 22 Ubuntu packages and the runner's matching Java 17 host JDK
+# may differ from upstream's exact host tool versions. Log the actual versions.
+# No executable artifact; only diagnostic logs and metadata are retained.
+name: Forge 1.20.1 - PS5 Java17 Linux experiment
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/forge-runtime-linux.yml'
+permissions:
+  contents: read
+concurrency:
+  group: forge-java17-linux-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    if: github.event.repository.private == false
+    runs-on: ubuntu-24.04
+    timeout-minutes: 100
+    steps:
+      - name: Inspect cloud runner
+        shell: bash
+        run: |
+          set -euo pipefail
+          uname -m
+          cat /etc/os-release
+          df -h .
+          free -h
+          test "$(uname -m)" = x86_64
+          test "$(awk '/^MemTotal:/ {print $2}' /proc/meminfo)" -ge 6000000
+          python3 -c 'import sys; assert sys.version_info >= (3,12)'
+          : "${JAVA_HOME_17_X64:?Runner Java17 JDK unavailable}"
+          for t in java javac jmod jlink jimage; do
+            test -x "$JAVA_HOME_17_X64/bin/$t"
+          done
+          "$JAVA_HOME_17_X64/bin/java" -version
+          "$JAVA_HOME_17_X64/bin/javac" -version
+          printf 'BOOT_JDK=%s\n' "$JAVA_HOME_17_X64" >> "$GITHUB_ENV"
+
+      - name: Check out public research source only
+        shell: bash
+        run: |
+          set -euo pipefail
+          git init runtime
+          git -C runtime remote add origin https://github.com/mateo-cogeanu/ps5-java25-homebrew.git
+          git -C runtime fetch --depth 1 origin bc5c1e21ce8285e96a4ef160f38726cc50150d06
+          git -C runtime checkout --detach FETCH_HEAD
+          test "$(git -C runtime rev-parse HEAD)" = bc5c1e21ce8285e96a4ef160f38726cc50150d06
+          cat > /tmp/forge-naming.patch <<'PATCH'
+          --- a/Development/tools/java_lts.py
+          +++ b/Development/tools/java_lts.py
+          @@ -208,6 +208,13 @@
+               args = parser.parse_args()
+               modules = tuple(dict.fromkeys(args.modules.split(',')))
+               supported = {'java.base','java.logging','java.management','jdk.management','jdk.unsupported','java.xml','java.prefs','java.datatransfer','java.desktop','jdk.zipfs'}
+          +    # Forge 1.20.1 experiment: only an explicitly requested Java 17 image gets
+          +    # the naming/DNS closure. No change to default images or Java 21.
+          +    forge_naming = {'java.security.sasl', 'java.naming', 'jdk.naming.dns'}
+          +    if args.major == 17:
+          +        supported |= forge_naming
+          +    if set(modules) & forge_naming and not (forge_naming | {'java.logging'}) <= set(modules):
+          +        parser.error('Forge naming experiment requires java.logging, java.security.sasl, java.naming and jdk.naming.dns together')
+               if not modules or modules[0] != 'java.base' or set(modules) - supported:
+                   parser.error('Modules must start with java.base and use reviewed class-only module names')
+               if args.modules != 'java.base' and not args.image:
+          PATCH
+          git -C runtime apply --check /tmp/forge-naming.patch
+          git -C runtime apply /tmp/forge-naming.patch
+          # Retain the original conservative two-job build setting.
+          python3 - <<'PY'
+          from pathlib import Path
+          path = Path("runtime/Development/tools/java_lts.py")
+          body = path.read_text()
+          old = "'--with-jobs=4'"
+          assert body.count(old) == 1
+          path.write_text(body.replace(old, "'--with-jobs=2'"))
+          PY
+
+      - name: Prepare Linux compiler tools from signed package repositories
+        shell: bash
+        run: |
+          set -euo pipefail
+          # LLVM's published APT signing-key fingerprint, scoped to this repository.
+          key="$(mktemp)"
+          curl --fail --silent --show-error --location --retry 3 \
+            https://apt.llvm.org/llvm-snapshot.gpg.key -o "$key"
+          fingerprint="$(gpg --batch --show-keys --with-colons "$key" | awk -F: '$1 == "fpr" && !seen {print $10; seen=1}')"
+          test "$fingerprint" = 6084F3CF814B57C1CF12EFD515CF4D18AF4F7421
+          gpg --batch --dearmor --output "$key.gpg" "$key"
+          sudo install -m 0644 "$key.gpg" /usr/share/keyrings/forge-lab-llvm.gpg
+          rm -f "$key" "$key.gpg"
+          printf '%s\n' 'deb [arch=amd64 signed-by=/usr/share/keyrings/forge-lab-llvm.gpg] https://apt.llvm.org/noble/ llvm-toolchain-noble-22 main' | sudo tee /etc/apt/sources.list.d/forge-lab-llvm.list
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            clang-22 lld-22 llvm-22 llvm-22-dev libclang-rt-22-dev \
+            build-essential autoconf zip unzip pkg-config libfreetype6-dev \
+            libasound2-dev libcups2-dev libx11-dev libxext-dev libxrender-dev \
+            libxtst-dev libxt-dev libxi-dev
+          LLVM_HOME=/usr/lib/llvm-22
+          printf 'LLVM_HOME=%s\nLLVM_CONFIG=%s/bin/llvm-config\n' "$LLVM_HOME" "$LLVM_HOME" >> "$GITHUB_ENV"
+          printf '%s/bin\n' "$LLVM_HOME" >> "$GITHUB_PATH"
+          "$LLVM_HOME/bin/llvm-config" --version
+          "$LLVM_HOME/bin/clang++" --version
+          "$LLVM_HOME/bin/ld.lld" --version
+          for t in llvm-config llvm-ar llvm-nm llvm-strip llvm-objcopy llvm-objdump llvm-readelf clang clang++ ld.lld; do
+            test -x "$LLVM_HOME/bin/$t"
+          done
+          gmake --version
+          df -h .
+
+      - name: Prepare pinned community PS5 compilation SDK
+        shell: bash
+        working-directory: runtime/Development
+        run: |
+          set -euo pipefail
+          python3 --version
+          gmake --version
+          mkdir -p .tools/native-sdk
+          curl --fail --silent --show-error --location --retry 3 --output .tools/native-sdk.zip https://github.com/ps5-payload-dev/sdk/releases/download/v0.42/ps5-payload-sdk.zip
+          printf '%s  %s\n' '8cfbc7cd5811e719eb4f0c47eea668d3dc7b40bc8ab11c4a5031d40c23ec02da' '.tools/native-sdk.zip' | sha256sum -c -
+          python3 -m zipfile -e .tools/native-sdk.zip .tools/native-sdk
+          chmod +x .tools/native-sdk/ps5-payload-sdk/bin/*
+          test -x .tools/native-sdk/ps5-payload-sdk/bin/prospero-clang++
+          df -h .
+
+      - name: Build and audit isolated Java17 target and Forge module image
+        shell: bash
+        working-directory: runtime/Development
+        run: |
+          set -euo pipefail
+          mkdir -p build/java-lts/17
+          python3 -u tools/java_lts.py --major 17 --boot-jdk "$BOOT_JDK" --llvm-home "$LLVM_HOME" --fetch-deps --build --image --modules java.base,java.logging,java.security.sasl,java.naming,jdk.naming.dns,jdk.unsupported,jdk.zipfs || {
+            rc=$?
+            for log in configure build image-gendata; do
+              f="build/java-lts/17/${log}.log"
+              if [ -f "$f" ]; then
+                echo "---- $log: last 100 lines ----"
+                tail -n 100 "$f"
+              fi
+            done
+            df -h .
+            exit "$rc"
+          }
+          test -s build/java-lts/17/audit.json
+          test -s build/java-lts/17/image-audit.json
+          cat build/java-lts/17/image-audit.json
+          echo 'Target image build succeeded; this is not a console-ready game or app.'
+
+      - name: Record build diagnostic reports (no game data)
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: forge-java17-linux-build-diagnostics
+          path: |
+            runtime/Development/build/java-lts/17/*.json
+            runtime/Development/build/java-lts/17/*.log
+          if-no-files-found: warn
+          retention-days: 5
