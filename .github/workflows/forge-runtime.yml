@@ -1,0 +1,149 @@
+# Independent source-only build experiment; not the official ProsperoCraft.
+# Upstream GPL-3.0-or-later code and bundled notices apply.
+# Patched module selection only; no PS5 writes or Minecraft files.
+# Homebrew LLVM 22 may differ from upstream's exact 22.1.7. Log its version.
+# No executable artifact; only diagnostic logs and metadata are retained.
+name: Forge 1.20.1 - PS5 Java17 build research
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/forge-runtime.yml'
+permissions:
+  contents: read
+concurrency:
+  group: forge-java17-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    if: github.event.repository.private == false
+    runs-on: macos-15
+    timeout-minutes: 100
+    steps:
+      - name: Inspect cloud runner
+        shell: bash
+        run: |
+          set -euo pipefail
+          uname -m
+          sw_vers
+          df -h .
+          sysctl hw.memsize
+          xcode-select -p
+          test "$(uname -m)" = arm64
+          test "$(sysctl -n hw.memsize)" -ge 6000000000
+
+      - name: Check out public research source only
+        shell: bash
+        run: |
+          set -euo pipefail
+          git init runtime
+          git -C runtime remote add origin https://github.com/mateo-cogeanu/ps5-java25-homebrew.git
+          git -C runtime fetch --depth 1 origin bc5c1e21ce8285e96a4ef160f38726cc50150d06
+          git -C runtime checkout --detach FETCH_HEAD
+          test "$(git -C runtime rev-parse HEAD)" = bc5c1e21ce8285e96a4ef160f38726cc50150d06
+          cat > /tmp/forge-naming.patch <<'PATCH'
+          --- a/Development/tools/java_lts.py
+          +++ b/Development/tools/java_lts.py
+          @@ -208,6 +208,13 @@
+               args = parser.parse_args()
+               modules = tuple(dict.fromkeys(args.modules.split(',')))
+               supported = {'java.base','java.logging','java.management','jdk.management','jdk.unsupported','java.xml','java.prefs','java.datatransfer','java.desktop','jdk.zipfs'}
+          +    # Forge 1.20.1 experiment: only an explicitly requested Java 17 image gets
+          +    # the naming/DNS closure. No change to default images or Java 21.
+          +    forge_naming = {'java.security.sasl', 'java.naming', 'jdk.naming.dns'}
+          +    if args.major == 17:
+          +        supported |= forge_naming
+          +    if set(modules) & forge_naming and not (forge_naming | {'java.logging'}) <= set(modules):
+          +        parser.error('Forge naming experiment requires java.logging, java.security.sasl, java.naming and jdk.naming.dns together')
+               if not modules or modules[0] != 'java.base' or set(modules) - supported:
+                   parser.error('Modules must start with java.base and use reviewed class-only module names')
+               if args.modules != 'java.base' and not args.image:
+          PATCH
+          git -C runtime apply --check /tmp/forge-naming.patch
+          git -C runtime apply /tmp/forge-naming.patch
+          # Limit OpenJDK compilation to two concurrent jobs on 7 GB RAM.
+          python3 - <<'PY'
+          from pathlib import Path
+          path = Path("runtime/Development/tools/java_lts.py")
+          body = path.read_text()
+          old = "'--with-jobs=4'"
+          assert body.count(old) == 1
+          path.write_text(body.replace(old, "'--with-jobs=2'"))
+          PY
+
+      - name: Prepare cloud compiler tools
+        shell: bash
+        run: |
+          set -euo pipefail
+          export HOMEBREW_NO_AUTO_UPDATE=1
+          export HOMEBREW_NO_INSTALL_CLEANUP=1
+          brew install llvm@22 lld@22 make autoconf
+          LLVM_HOME="$(brew --prefix llvm@22)"
+          LLD="$(brew --prefix lld@22)/bin/ld.lld"
+          printf 'LLVM_HOME=%s\nLLD=%s\nLLVM_CONFIG=%s/bin/llvm-config\n' "$LLVM_HOME" "$LLD" "$LLVM_HOME" >> "$GITHUB_ENV"
+          printf '%s/bin\n%s/bin\n%s/bin\n%s/bin\n' "$LLVM_HOME" "$(brew --prefix lld@22)" "$(brew --prefix make)" "$(brew --prefix autoconf)" >> "$GITHUB_PATH"
+          # SDK wrappers may resolve ld.lld through llvm-config --bindir.
+          if [ ! -e "$LLVM_HOME/bin/ld.lld" ]; then
+            ln -s "$LLD" "$LLVM_HOME/bin/ld.lld"
+          fi
+          "$LLVM_HOME/bin/llvm-config" --version
+          "$LLD" --version
+          for t in llvm-config llvm-ar llvm-nm llvm-strip llvm-objcopy llvm-objdump llvm-readelf clang++; do
+            test -x "$LLVM_HOME/bin/$t"
+          done
+          if ! python3 -c 'import sys; assert sys.version_info >= (3,12)'; then
+            brew install python@3.12
+            printf '%s/libexec/bin\n' "$(brew --prefix python@3.12)" >> "$GITHUB_PATH"
+          fi
+          df -h .
+
+      - name: Prepare pinned community PS5 compilation SDK
+        shell: bash
+        working-directory: runtime/Development
+        run: |
+          set -euo pipefail
+          python3 --version
+          gmake --version
+          mkdir -p .tools/native-sdk
+          curl --fail --silent --show-error --location --retry 3 --output .tools/native-sdk.zip https://github.com/ps5-payload-dev/sdk/releases/download/v0.42/ps5-payload-sdk.zip
+          printf '%s  %s\n' '8cfbc7cd5811e719eb4f0c47eea668d3dc7b40bc8ab11c4a5031d40c23ec02da' '.tools/native-sdk.zip' | shasum -a 256 -c -
+          python3 -m zipfile -e .tools/native-sdk.zip .tools/native-sdk
+          chmod +x .tools/native-sdk/ps5-payload-sdk/bin/*
+          test -x .tools/native-sdk/ps5-payload-sdk/bin/prospero-clang++
+          df -h .
+
+      - name: Build and audit isolated Java17 target and Forge module image
+        shell: bash
+        working-directory: runtime/Development
+        run: |
+          set -euo pipefail
+          mkdir -p build/java-lts/17
+          python3 -u tools/java_lts.py --major 17 --llvm-home "$LLVM_HOME" --fetch-deps --build --image --modules java.base,java.logging,java.security.sasl,java.naming,jdk.naming.dns,jdk.unsupported,jdk.zipfs || {
+            rc=$?
+            for log in configure build image-gendata; do
+              f="build/java-lts/17/${log}.log"
+              if [ -f "$f" ]; then
+                echo "---- $log: last 100 lines ----"
+                tail -n 100 "$f"
+              fi
+            done
+            df -h .
+            exit "$rc"
+          }
+          test -s build/java-lts/17/audit.json
+          test -s build/java-lts/17/image-audit.json
+          cat build/java-lts/17/image-audit.json
+          echo 'Target image build succeeded; this is not a console-ready game or app.'
+
+      - name: Record build diagnostic reports (no game data)
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: forge-java17-build-diagnostics
+          path: |
+            runtime/Development/build/java-lts/17/*.json
+            runtime/Development/build/java-lts/17/*.log
+          if-no-files-found: warn
+          retention-days: 5
