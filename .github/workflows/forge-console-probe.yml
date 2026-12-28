@@ -1,0 +1,368 @@
+# Independent source-only build experiment; not the official ProsperoCraft.
+# Upstream GPL-3.0-or-later code and bundled notices apply.
+# Patched module selection only; no PS5 writes or Minecraft files.
+# Experimental Linux host: upstream's validated build host is macOS.
+# Signed LLVM 22 Ubuntu packages and the runner's matching Java 17 host JDK
+# may differ from upstream's exact host tool versions. Log the actual versions.
+# Isolated no-game homebrew test; temporary package and corresponding source.
+# Never modify or install over any existing title.
+name: Forge Lab - isolated Java17 console test
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/forge-console-probe.yml'
+permissions:
+  contents: read
+concurrency:
+  group: forge-java17-console-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    if: github.event.repository.private == false
+    runs-on: ubuntu-24.04
+    timeout-minutes: 100
+    steps:
+      - name: Inspect cloud runner
+        shell: bash
+        run: |
+          set -euo pipefail
+          uname -m
+          cat /etc/os-release
+          df -h .
+          free -h
+          test "$(uname -m)" = x86_64
+          test "$(awk '/^MemTotal:/ {print $2}' /proc/meminfo)" -ge 6000000
+          python3 -c 'import sys; assert sys.version_info >= (3,12)'
+          : "${JAVA_HOME_17_X64:?Runner Java17 JDK unavailable}"
+          for t in java javac jmod jlink jimage; do
+            test -x "$JAVA_HOME_17_X64/bin/$t"
+          done
+          "$JAVA_HOME_17_X64/bin/java" -version
+          "$JAVA_HOME_17_X64/bin/javac" -version
+          printf 'BOOT_JDK=%s\n' "$JAVA_HOME_17_X64" >> "$GITHUB_ENV"
+
+      - name: Check out public research source only
+        shell: bash
+        run: |
+          set -euo pipefail
+          git init runtime
+          git -C runtime remote add origin https://github.com/mateo-cogeanu/ps5-java25-homebrew.git
+          git -C runtime fetch --depth 1 origin bc5c1e21ce8285e96a4ef160f38726cc50150d06
+          git -C runtime checkout --detach FETCH_HEAD
+          test "$(git -C runtime rev-parse HEAD)" = bc5c1e21ce8285e96a4ef160f38726cc50150d06
+          cat > /tmp/forge-naming.patch <<'PATCH'
+          --- a/Development/tools/java_lts.py
+          +++ b/Development/tools/java_lts.py
+          @@ -208,6 +208,13 @@
+               args = parser.parse_args()
+               modules = tuple(dict.fromkeys(args.modules.split(',')))
+               supported = {'java.base','java.logging','java.management','jdk.management','jdk.unsupported','java.xml','java.prefs','java.datatransfer','java.desktop','jdk.zipfs'}
+          +    # Forge 1.20.1 experiment: only an explicitly requested Java 17 image gets
+          +    # the naming/DNS closure. No change to default images or Java 21.
+          +    forge_naming = {'java.security.sasl', 'java.naming', 'jdk.naming.dns'}
+          +    if args.major == 17:
+          +        supported |= forge_naming
+          +    if set(modules) & forge_naming and not (forge_naming | {'java.logging'}) <= set(modules):
+          +        parser.error('Forge naming experiment requires java.logging, java.security.sasl, java.naming and jdk.naming.dns together')
+               if not modules or modules[0] != 'java.base' or set(modules) - supported:
+                   parser.error('Modules must start with java.base and use reviewed class-only module names')
+               if args.modules != 'java.base' and not args.image:
+          PATCH
+          git -C runtime apply --check /tmp/forge-naming.patch
+          git -C runtime apply /tmp/forge-naming.patch
+          # Retain the original conservative two-job build setting.
+          python3 - <<'PY'
+          from pathlib import Path
+          path = Path("runtime/Development/tools/java_lts.py")
+          body = path.read_text()
+          old = "'--with-jobs=4'"
+          assert body.count(old) == 1
+          body = body.replace(old, "'--with-jobs=2'")
+          # On Linux JDK17's configure looks for cc/g++ even for a clang
+          # cross-build. Set the independent host C/C++ tools explicitly.
+          # Keep the target CC/CXX and SDK sysroot unchanged.
+          configure_anchor = "        with (output / 'configure.log').open('w') as log:"
+          assert body.count(configure_anchor) == 1
+          host_tools = ("        command += ['BUILD_CC=' + str(tool(llvm, 'clang')),\n"
+                        "                    'BUILD_CXX=' + str(tool(llvm, 'clang++'))]\n")
+          path.write_text(body.replace(configure_anchor, host_tools + configure_anchor))
+          PY
+
+      - name: Prepare Linux compiler tools from signed package repositories
+        shell: bash
+        run: |
+          set -euo pipefail
+          # LLVM's published APT signing-key fingerprint, scoped to this repository.
+          key="$(mktemp)"
+          curl --fail --silent --show-error --location --retry 3 \
+            https://apt.llvm.org/llvm-snapshot.gpg.key -o "$key"
+          fingerprint="$(gpg --batch --show-keys --with-colons "$key" | awk -F: '$1 == "fpr" && !seen {print $10; seen=1}')"
+          test "$fingerprint" = 6084F3CF814B57C1CF12EFD515CF4D18AF4F7421
+          gpg --batch --dearmor --output "$key.gpg" "$key"
+          sudo install -m 0644 "$key.gpg" /usr/share/keyrings/forge-lab-llvm.gpg
+          rm -f "$key" "$key.gpg"
+          printf '%s\n' 'deb [arch=amd64 signed-by=/usr/share/keyrings/forge-lab-llvm.gpg] https://apt.llvm.org/noble/ llvm-toolchain-noble-22 main' | sudo tee /etc/apt/sources.list.d/forge-lab-llvm.list
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            clang-22 lld-22 llvm-22 llvm-22-dev libclang-rt-22-dev \
+            build-essential autoconf zip unzip pkg-config libfreetype6-dev \
+            python3-pil zlib1g-dev \
+            libasound2-dev libcups2-dev libx11-dev libxext-dev libxrender-dev \
+            libxtst-dev libxt-dev libxi-dev
+          LLVM_HOME=/usr/lib/llvm-22
+          printf 'LLVM_HOME=%s\nLLVM_CONFIG=%s/bin/llvm-config\n' "$LLVM_HOME" "$LLVM_HOME" >> "$GITHUB_ENV"
+          printf '%s/bin\n' "$LLVM_HOME" >> "$GITHUB_PATH"
+          "$LLVM_HOME/bin/llvm-config" --version
+          "$LLVM_HOME/bin/clang++" --version
+          "$LLVM_HOME/bin/ld.lld" --version
+          python3 -c 'from PIL import Image, ImageDraw, ImageFont; print(Image.__version__)'
+          for t in llvm-config llvm-ar llvm-nm llvm-strip llvm-objcopy llvm-objdump llvm-readelf clang clang++ ld.lld; do
+            test -x "$LLVM_HOME/bin/$t"
+          done
+          # Compile and run tiny native host helpers; NOT PS5 executables.
+          printf '%s\n' '#include <stdio.h>' 'int main(void) { puts("Linux host C works"); return 0; }' | "$LLVM_HOME/bin/clang" -x c - -o "$RUNNER_TEMP/forge-host-c"
+          "$RUNNER_TEMP/forge-host-c"
+          printf '%s\n' '#include <iostream>' 'int main() { std::cout << "Linux host C++ works" << std::endl; }' | "$LLVM_HOME/bin/clang++" -x c++ - -o "$RUNNER_TEMP/forge-host-cxx"
+          "$RUNNER_TEMP/forge-host-cxx"
+          gmake --version
+          df -h .
+
+      - name: Prepare pinned community PS5 compilation SDK
+        shell: bash
+        working-directory: runtime/Development
+        run: |
+          set -euo pipefail
+          python3 --version
+          gmake --version
+          mkdir -p .tools/native-sdk
+          curl --fail --silent --show-error --location --retry 3 --output .tools/native-sdk.zip https://github.com/ps5-payload-dev/sdk/releases/download/v0.42/ps5-payload-sdk.zip
+          printf '%s  %s\n' '8cfbc7cd5811e719eb4f0c47eea668d3dc7b40bc8ab11c4a5031d40c23ec02da' '.tools/native-sdk.zip' | sha256sum -c -
+          python3 -m zipfile -e .tools/native-sdk.zip .tools/native-sdk
+          chmod +x .tools/native-sdk/ps5-payload-sdk/bin/*
+          test -x .tools/native-sdk/ps5-payload-sdk/bin/prospero-clang++
+          df -h .
+
+
+      - name: Prepare dedicated probe and pinned native application tools
+        shell: bash
+        working-directory: runtime/Development
+        run: |
+          set -euo pipefail
+          git init .tools/native-app
+          git -C .tools/native-app remote add origin https://github.com/blackbearreloaded/ps5-native-app-boilerplate.git
+          git -C .tools/native-app fetch --depth 1 origin e79502f4ce3c278e41c172fe14b6ffe5164b29d3
+          git -C .tools/native-app checkout --detach FETCH_HEAD
+          test "$(git -C .tools/native-app rev-parse HEAD)" = e79502f4ce3c278e41c172fe14b6ffe5164b29d3
+          test -f .tools/native-app/tooling/native/ps5-pie.ld
+          cat > "$RUNNER_TEMP/prepare-probe.py" <<'PYTHON'
+          """Create our isolated no-game Java 17 probe from pinned upstream sources."""
+          from pathlib import Path
+          import json
+          import shutil
+          import sys
+          import zipfile
+
+          def replace_once(body, before, after):
+              if body.count(before) != 1:
+                  raise ValueError("Unexpected pinned source anchor: " + before)
+              return body.replace(before, after)
+
+          root = Path(sys.argv[1]).resolve()
+          source = root / "java25/lts/probe"
+          probe = root / "build/forge-lab-probe-source"
+          extra = root / "build/forge-lab-fixture"
+          shutil.copytree(source, probe)
+          extra.mkdir(parents=True, exist_ok=False)
+          with zipfile.ZipFile(extra / "fixture.zip", "w", zipfile.ZIP_DEFLATED) as z:
+              info = zipfile.ZipInfo("forge-lab.txt", (2026, 12, 28, 0, 0, 0))
+              info.compress_type = zipfile.ZIP_DEFLATED
+              z.writestr(info, b"forge-lab-java17\n")
+          p = probe / "param.json"
+          m = json.loads(p.read_text())
+          assert m["titleId"] == "PPSA99876"
+          m.update(titleId="PPSA99467", conceptId="99467", contentId="IV9999-PPSA99467_00-FORGELABJAVA1701", contentVersion="01.000.001")
+          m["localizedParameters"]["en-US"]["titleName"] = "Forge Lab Java17 - DEV TEST"
+          m["pubtools"]["creationDate"] = "2026-12-28 00:00:00"
+          p.write_text(json.dumps(m, indent=2) + "\n")
+          p = probe / "HelloLts.java"
+          s = p.read_text()
+          s = replace_once(s, "        return 17;\n", "        validateForgeSupport();\n        return 17;\n")
+          s = replace_once(s, "    private HelloLts() { }", """    // Real system module and read-only archive checks. No game or networking.
+              static void validateForgeSupport() throws Exception {
+                  String[][] checks = {
+                      {"java.logging", "java.util.logging.Logger"},
+                      {"java.security.sasl", "javax.security.sasl.Sasl"},
+                      {"java.naming", "javax.naming.InitialContext"},
+                      {"jdk.naming.dns", "com.sun.jndi.dns.DnsContextFactory"},
+                      {"jdk.unsupported", "sun.misc.Unsafe"},
+                      {"jdk.zipfs", "jdk.nio.zipfs.ZipFileSystemProvider"}
+                  };
+                  ModuleLayer boot = ModuleLayer.boot();
+                  for (String[] check : checks) {
+                      Module m = boot.findModule(check[0]).orElseThrow();
+                      if (Class.forName(m, check[1]) == null)
+                          throw new AssertionError("Missing class " + check[1]);
+                  }
+                  if (!boot.findModule("jdk.naming.dns").orElseThrow().isExported(
+                          "com.sun.jndi.dns", boot.findModule("java.naming").orElseThrow()))
+                      throw new AssertionError("Missing DNS export");
+                  if (java.nio.file.spi.FileSystemProvider.installedProviders().stream()
+                          .noneMatch(provider -> provider.getScheme().equals("jar")))
+                      throw new AssertionError("Missing jar provider");
+                  java.nio.file.Path archive = java.nio.file.Path.of(
+                      System.getProperty("forge.lab.archive"));
+                  try (java.nio.file.FileSystem fs = java.nio.file.FileSystems.newFileSystem(
+                          archive, java.util.Map.of())) {
+                      byte[] actual = java.nio.file.Files.readAllBytes(fs.getPath("/forge-lab.txt"));
+                      byte[] expected = "forge-lab-java17\\n".getBytes(java.nio.charset.StandardCharsets.UTF_8);
+                      if (!java.util.Arrays.equals(actual, expected))
+                          throw new AssertionError("Archive bytes differ");
+                  }
+              }
+
+              private HelloLts() { }""")
+          p.write_text(s)
+          p = probe / "startup.cpp"
+          s = p.read_text()
+          for a,b in [
+              ("Run Java / exceptions / JNI / worker thread", "Run Java / JNI / naming and ZIP modules"),
+              ("/download0/java17-startup.log", "/download0/forge-lab-java17.log"),
+              ("Java17 standalone startup probe 01.000.002; no Minecraft or Java25 integration", "Forge Lab Java17 diagnostic 01.000.001; no game"),
+              ("   {const_cast<char*>(\"-Djava.class.path=/app0/assets/java17/classes\"),nullptr},", """   {const_cast<char*>("--add-modules=java.naming,jdk.naming.dns,jdk.unsupported,jdk.zipfs"),nullptr},
+             {const_cast<char*>("--add-exports=jdk.naming.dns/com.sun.jndi.dns=java.naming"),nullptr},
+             {const_cast<char*>("-Dforge.lab.archive=/app0/assets/java17/extra/fixture.zip"),nullptr},
+             {const_cast<char*>("-Djava.class.path=/app0/assets/java17/classes"),nullptr},"""),
+              ("Java17 arithmetic, StrictMath, exceptions, JNI, Java thread", "Java17 Java/JNI/thread, required modules and ZIP read"),
+              ("Java17 startup probe - 01.000.002", "Forge Lab Java17 - 01.000.001"),
+              ("Reports: download0/java17-startup.log", "Reports: download0/forge-lab-java17.log"),
+              ("Java17 standalone startup probe ready", "Forge Lab standalone test ready"),
+          ]:
+              s = replace_once(s, a, b)
+          p.write_text(s)
+          print("Created independent no-game test sources:", probe)
+          PYTHON
+
+          python3 "$RUNNER_TEMP/prepare-probe.py" "$PWD"
+          # Same Java source, real matching host VM; verify native JNI and ZIP checks.
+          python3 -u tools/test_java_lts_startup.py --major 17 \
+            --llvm-home "$LLVM_HOME" --boot-jdk "$BOOT_JDK" \
+            --probe-dir "$PWD/build/forge-lab-probe-source" \
+            --output-dir "$PWD/build/forge-lab-host" \
+            --vm-option=--add-modules=java.naming,jdk.naming.dns,jdk.unsupported,jdk.zipfs \
+            --vm-option=--add-exports=jdk.naming.dns/com.sun.jndi.dns=java.naming \
+            --vm-option="-Dforge.lab.archive=$PWD/build/forge-lab-fixture/fixture.zip"
+
+      - name: Build and audit isolated Java17 target and Forge module image
+        shell: bash
+        working-directory: runtime/Development
+        run: |
+          set -euo pipefail
+          mkdir -p build/java-lts/17
+          python3 -u tools/java_lts.py --major 17 --boot-jdk "$BOOT_JDK" --llvm-home "$LLVM_HOME" --fetch-deps --build --image --modules java.base,java.logging,java.security.sasl,java.naming,jdk.naming.dns,jdk.unsupported,jdk.zipfs || {
+            rc=$?
+            for log in configure build image-gendata; do
+              f="build/java-lts/17/${log}.log"
+              if [ -f "$f" ]; then
+                echo "---- $log: last 100 lines ----"
+                tail -n 100 "$f"
+              fi
+            done
+            df -h .
+            exit "$rc"
+          }
+          test -s build/java-lts/17/audit.json
+          test -s build/java-lts/17/image-audit.json
+          cat build/java-lts/17/image-audit.json
+          echo 'Target image build succeeded; this is not a console-ready game or app.'
+
+
+      - name: Package and verify separate native test title (no game)
+        shell: bash
+        working-directory: runtime/Development
+        run: |
+          set -euo pipefail
+          mkdir -p build/forge-lab-package
+          python3 -u tools/package_java_lts_probe.py --major 17 \
+            --llvm-home "$LLVM_HOME" --lld "$LLVM_HOME/bin/ld.lld" --boot-jdk "$BOOT_JDK" \
+            --probe-dir "$PWD/build/forge-lab-probe-source" \
+            --extra-assets "$PWD/build/forge-lab-fixture" \
+            --image-dir "$PWD/build/java-lts/17/boot-image" \
+            --work-dir "$PWD/build/forge-lab-package" 2>&1 | tee build/forge-lab-package/packaging.log
+          python3 - <<'PY'
+          import hashlib, json, pathlib, zipfile
+          package = pathlib.Path("dist/PPSA99467.zip")
+          audit = json.loads(pathlib.Path("build/forge-lab-package/package-audit.json").read_text())
+          assert audit["titleId"] == "PPSA99467" and audit["console"] == "NOT RUN"
+          assert hashlib.sha256(package.read_bytes()).hexdigest() == audit["packageSha256"]
+          with zipfile.ZipFile(package) as z:
+              assert z.testzip() is None
+              names = z.namelist()
+              assert all(n.startswith("PPSA99467/") for n in names)
+              assert all(not n.lower().endswith(".jar") for n in names)
+              expected = ["eboot.bin", "sce_sys/param.json", "assets/java17/lib/modules",
+                          "assets/java17/classes/HelloLts.class", "assets/java17/extra/fixture.zip"]
+              assert all("PPSA99467/" + n in names for n in expected)
+              assert z.read("PPSA99467/assets/java17/extra/fixture.zip") == pathlib.Path("build/forge-lab-fixture/fixture.zip").read_bytes()
+              p = json.loads(z.read("PPSA99467/sce_sys/param.json"))
+              assert p["titleId"] == "PPSA99467" and p["conceptId"] == "99467"
+          print("PASS isolated package structure, exact fixture, checksums; console execution pending")
+          pathlib.Path("dist/SHA256SUMS.txt").write_text(audit["packageSha256"] + "  PPSA99467.zip\n")
+          PY
+
+      - name: Preserve corresponding public source for the test binary
+        shell: bash
+        working-directory: runtime/Development
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/forge-lab-source"
+          dst="$RUNNER_TEMP/forge-lab-source"
+          git -C .. archive --format=tar.gz -o "$dst/runtime-upstream.tar.gz" HEAD
+          git -C .. diff --binary HEAD > "$dst/runtime-local-changes.patch"
+          git -C .tools/native-app archive --format=tar.gz -o "$dst/native-tooling.tar.gz" HEAD
+          git -C .tools/java17/openjdk archive --format=tar.gz -o "$dst/openjdk17-upstream.tar.gz" HEAD
+          git -C .tools/java17/openjdk diff --binary HEAD > "$dst/openjdk17-local-changes.patch"
+          cp -a build/forge-lab-probe-source "$dst/consumer-probe"
+          cp "$RUNNER_TEMP/prepare-probe.py" "$dst/"
+          cp build/forge-lab-fixture/fixture.zip "$dst/"
+          printf '%s\n' "Independent no-game experiment; not ProsperoCraft or a release." \
+            "Workflow and build instructions: https://github.com/$GITHUB_REPOSITORY/blob/$GITHUB_SHA/.github/workflows/forge-console-probe.yml" \
+            "Pinned SDK source and license: https://github.com/ps5-payload-dev/sdk/tree/v0.42" \
+            "Sources, build patches and licenses are preserved; console validation is pending." > "$dst/README.txt"
+
+      - name: Record test package and Java build diagnostics
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: forge-java17-console-probe-diagnostics
+          path: |
+            runtime/Development/build/java-lts/17/*.json
+            runtime/Development/build/java-lts/17/*.log
+            runtime/Development/build/forge-lab-host/result.log
+            runtime/Development/build/forge-lab-package/*.json
+            runtime/Development/build/forge-lab-package/*.log
+            runtime/Development/build/forge-lab-package/resident/audit.json
+          if-no-files-found: warn
+          retention-days: 5
+
+      - name: Retain corresponding source (separate from test ZIP)
+        uses: actions/upload-artifact@v4
+        with:
+          name: forge-lab-corresponding-source
+          path: ${{ runner.temp }}/forge-lab-source/
+          if-no-files-found: error
+          retention-days: 3
+          compression-level: 0
+
+      - name: Retain temporary standalone test ZIP
+        uses: actions/upload-artifact@v4
+        with:
+          name: forge-lab-java17-PPSA99467-test-001
+          path: |
+            runtime/Development/dist/PPSA99467.zip
+            runtime/Development/dist/SHA256SUMS.txt
+          if-no-files-found: error
+          retention-days: 3
+          compression-level: 0
