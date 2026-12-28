@@ -228,6 +228,13 @@ jobs:
           p.write_text(s)
           p = probe / "startup.cpp"
           s = p.read_text()
+          # Patch 0018 declares this observer weak and optional; the native packaging
+          # linker nevertheless rejects the unresolved symbol. Opt out explicitly.
+          # No worker-stack access, allocation, synchronization or fake success.
+          s = replace_once(s, '#include <cstdarg>\n', '#include <cstdarg>\n#include <cstddef>\n')
+          s = replace_once(s, 'using Initializer=void(*)();\n',
+              'extern "C" void ps5_lts_observe_worker_stack(const void*, std::size_t) noexcept {}\n'
+              'using Initializer=void(*)();\n')
           for a,b in [
               ("Run Java / exceptions / JNI / worker thread", "Run Java / JNI / naming and ZIP modules"),
               ("/download0/java17-startup.log", "/download0/forge-lab-java17.log"),
