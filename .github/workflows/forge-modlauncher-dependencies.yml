@@ -1,0 +1,62 @@
+name: Forge Lab 005 - pinned ModLauncher libraries
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/forge-modlauncher-dependencies.yml']
+permissions:
+  contents: read
+jobs:
+  dependencies:
+    if: github.event.repository.private == false
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    steps:
+      - name: Fetch and verify four open-source Java libraries (no Minecraft game)
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p out
+          python3 - <<'PY'
+          import hashlib, json, pathlib, subprocess, zipfile
+          items=[
+              ("cpw/mods/modlauncher/10.0.9/modlauncher-10.0.9.jar","06d9443f56f50bb85cea383686ff9c867391458b",130343,"https://maven.minecraftforge.net/"),
+              ("net/sf/jopt-simple/jopt-simple/5.0.4/jopt-simple-5.0.4.jar","4fdac2fbe92dfad86aa6e9301736f6b4342a3f5c",78146,"https://libraries.minecraft.net/"),
+              ("org/apache/logging/log4j/log4j-api/2.19.0/log4j-api-2.19.0.jar","ea1b37f38c327596b216542bc636cfdc0b8036fa",317566,"https://libraries.minecraft.net/"),
+              ("org/apache/logging/log4j/log4j-core/2.19.0/log4j-core-2.19.0.jar","3b6eeb4de4c49c0fe38a4ee27188ff5fee44d0bb",1864386,"https://libraries.minecraft.net/"),
+          ]
+          out=pathlib.Path("out")
+          pins=[]
+          for name,sha1,size,base in items:
+              p=out/"libraries"/name
+              p.parent.mkdir(parents=True,exist_ok=True)
+              subprocess.run(["curl","--fail","--silent","--show-error","--location","--retry","2","--max-time","60",base+name,"-o",str(p)],check=True)
+              b=p.read_bytes()
+              assert len(b)==size and hashlib.sha1(b).hexdigest()==sha1,name
+              with zipfile.ZipFile(p) as z: assert z.testzip() is None
+              pins.append({"path": name,"sha1":sha1,"sha256":hashlib.sha256(b).hexdigest(),"size":size,"url":base+name})
+              subprocess.run(["$JAVA_HOME_17_X64/bin/jar".replace("$JAVA_HOME_17_X64",__import__('os').environ["JAVA_HOME_17_X64"]),"--describe-module","--file",str(p)],check=True)
+          (out/"pins.json").write_text(json.dumps(pins,indent=2)+"\n")
+          (out/"SOURCE-LICENSES.txt").write_text(
+              "Only upstream unmodified open-source Java dependencies; no game files.\n"
+              "ModLauncher 10.0.9 LGPL-3.0: https://github.com/McModLauncher/modlauncher/tree/dcd20f30 ; corresponding official source at https://maven.minecraftforge.net/cpw/mods/modlauncher/10.0.9/modlauncher-10.0.9-sources.jar\n"
+              "jopt-simple 5.0.4 MIT: https://github.com/jopt-simple/jopt-simple/tree/jopt-simple-5.0.4\n"
+              "Apache Log4j 2.19.0 Apache-2.0: https://github.com/apache/logging-log4j2/tree/rel/2.19.0\n"
+              "Original library notices remain inside each JAR.\n"
+          )
+          PY
+      - name: Preserve the official LGPL corresponding sources and source license
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p out/sources
+          curl --fail --silent --show-error --location --retry 2 --max-time 60 https://maven.minecraftforge.net/cpw/mods/modlauncher/10.0.9/modlauncher-10.0.9-sources.jar -o out/sources/modlauncher-10.0.9-sources.jar
+          unzip -tq out/sources/modlauncher-10.0.9-sources.jar
+          curl --fail --silent --show-error --location --retry 2 --max-time 60 https://raw.githubusercontent.com/McModLauncher/modlauncher/dcd20f30/LICENSE -o out/sources/ModLauncher-LICENSE.txt
+      - name: Retain temporary Java-only dependency bundle
+        uses: actions/upload-artifact@v4
+        with:
+          name: forge-lab-005-pinned-libraries
+          path: out/
+          if-no-files-found: error
+          retention-days: 3
