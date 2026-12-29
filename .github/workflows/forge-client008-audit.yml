@@ -1,0 +1,60 @@
+name: Forge Lab 008 - inspect actual ProsperoCraft client worker
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/forge-client008-audit.yml']
+permissions:
+  contents: read
+jobs:
+  audit:
+    if: github.event.repository.private == false
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    steps:
+      - name: Audit exact open-source client release 339 and Forge bootstrap source
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir out
+          python3 - <<'PY'
+          import json, urllib.request, hashlib, zipfile
+          from pathlib import Path
+          def get(url):
+              return urllib.request.urlopen(urllib.request.Request(url, headers={'User-Agent':'ForgeLab-008'}),timeout=90)
+          release=json.load(get('https://api.github.com/repos/mateo-cogeanu/ProsperoCraft/releases/latest'))
+          asset=next(x for x in release['assets'] if x['name']=='PPSA99874.zip')
+          print(release['tag_name'],asset['size'],flush=True)
+          # The exact 339 app is GPL homebrew, contains no Minecraft game files.
+          with get(asset['browser_download_url']) as stream, open('release.zip','wb') as out:
+              while data:=stream.read(1024*1024):
+                  out.write(data)
+          digest=hashlib.file_digest(open('release.zip','rb'),'sha256').hexdigest()
+          print('release SHA256',digest,flush=True)
+          assert digest=='c932312abc07fbb45e5b9e2369f6459dedcdfda4cacc6ae40a386f1fd3a64ec0', 'release changed; stop'
+          with zipfile.ZipFile('release.zip') as z:
+              prefix='PPSA99874/assets/java17/'
+              for n in (prefix+'lib/modules',prefix+'classes/HelloLts.class',prefix+'extra/lwjgl331.jar'):
+                  Path(Path(n).name).write_bytes(z.read(n))
+              info={n:{'size':z.getinfo(n).file_size,'sha256':hashlib.sha256(z.read(n)).hexdigest()} for n in (prefix+'classes/HelloLts.class',prefix+'extra/lwjgl331.jar',prefix+'lib/modules','PPSA99874/java17-331.bin','PPSA99874/sce_sys/param.json')}
+              Path('out/worker.json').write_text(json.dumps(info,indent=2))
+              Path('out/overlay-entries.txt').write_text('\n'.join(zipfile.ZipFile('lwjgl331.jar').namelist()))
+          for name,url in [
+              ('bootstraplauncher-1.1.2-sources.jar','https://maven.minecraftforge.net/cpw/mods/bootstraplauncher/1.1.2/bootstraplauncher-1.1.2-sources.jar'),
+              ('securejarhandler-2.1.10-sources.jar','https://maven.minecraftforge.net/cpw/mods/securejarhandler/2.1.10/securejarhandler-2.1.10-sources.jar')]:
+              try:
+                  data=get(url).read()
+                  Path('out',name).write_bytes(data)
+              except Exception as error:
+                  print(name,type(error).__name__,str(error))
+          PY
+          "$JAVA_HOME_17_X64/bin/jimage" list modules | grep '^Module:' | tee out/worker-modules.txt
+          "$JAVA_HOME_17_X64/bin/javap" -p HelloLts.class > out/entry-signatures.txt
+          "$JAVA_HOME_17_X64/bin/javap" -p -c -cp lwjgl331.jar prosperocraft.lwjgl331.Bootstrap > out/lwjgl-bootstrap.txt
+      - name: Retain no-game compatibility report and open-source Forge source archives
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: forge-client008-audit
+          path: out/
+          retention-days: 3
