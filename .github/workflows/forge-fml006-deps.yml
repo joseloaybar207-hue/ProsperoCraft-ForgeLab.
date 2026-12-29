@@ -1,0 +1,58 @@
+name: Forge Lab 006 - FML discovery publisher libraries
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/forge-fml006-deps.yml']
+permissions:
+  contents: read
+jobs:
+  deps:
+    if: github.event.repository.private == false
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    steps:
+      - name: Fetch only publisher-pinned open-source Java libraries and metadata
+        run: |
+          set -euo pipefail
+          python3 - <<'PYTHON_SOURCE'
+          from pathlib import Path
+          import hashlib,json,urllib.request,zipfile,io,concurrent.futures
+          pins = [{'path': 'net/minecraftforge/accesstransformers/8.0.4/accesstransformers-8.0.4.jar', 'sha1': '272d240aa73f42195b2a68e2ebd8b701ecf41f63', 'size': 77756, 'url': 'https://maven.minecraftforge.net/net/minecraftforge/accesstransformers/8.0.4/accesstransformers-8.0.4.jar', 'roles': ['runtime']}, {'path': 'org/antlr/antlr4-runtime/4.9.1/antlr4-runtime-4.9.1.jar', 'sha1': '428664f05d2b7f7b7610204b5aa7c1763f62011a', 'size': 337868, 'url': 'https://maven.minecraftforge.net/org/antlr/antlr4-runtime/4.9.1/antlr4-runtime-4.9.1.jar', 'roles': ['runtime']}, {'path': 'net/minecraftforge/eventbus/6.2.33/eventbus-6.2.33.jar', 'sha1': '3fae69cfa9c5095bcc25c0a8a3ed9b26c156f922', 'size': 64014, 'url': 'https://maven.minecraftforge.net/net/minecraftforge/eventbus/6.2.33/eventbus-6.2.33.jar', 'roles': ['runtime']}, {'path': 'net/minecraftforge/forgespi/7.0.1/forgespi-7.0.1.jar', 'sha1': '3b4972a0cdb135853dba219be61a79b22cff1309', 'size': 29831, 'url': 'https://maven.minecraftforge.net/net/minecraftforge/forgespi/7.0.1/forgespi-7.0.1.jar', 'roles': ['runtime']}, {'path': 'net/minecraftforge/coremods/5.2.4/coremods-5.2.4.jar', 'sha1': 'e30bab269d896613e38396274711410b3a0e4b87', 'size': 31872, 'url': 'https://maven.minecraftforge.net/net/minecraftforge/coremods/5.2.4/coremods-5.2.4.jar', 'roles': ['runtime']}, {'path': 'net/minecraftforge/unsafe/0.2.0/unsafe-0.2.0.jar', 'sha1': '54d7a0a5e8fdb71b973025caa46f341ae5904f39', 'size': 2834, 'url': 'https://maven.minecraftforge.net/net/minecraftforge/unsafe/0.2.0/unsafe-0.2.0.jar', 'roles': ['runtime']}, {'path': 'net/minecraftforge/mergetool/1.1.5/mergetool-1.1.5-api.jar', 'sha1': 'f3da18e12c696d35a47c82cbb2cc8b5aa15e1154', 'size': 2572, 'url': 'https://maven.minecraftforge.net/net/minecraftforge/mergetool/1.1.5/mergetool-1.1.5-api.jar', 'roles': ['runtime']}, {'path': 'com/electronwill/night-config/core/3.6.4/core-3.6.4.jar', 'sha1': '510f174abbf1c947494db50ef2445683bd52c230', 'size': 199834, 'url': 'https://maven.minecraftforge.net/com/electronwill/night-config/core/3.6.4/core-3.6.4.jar', 'roles': ['runtime']}, {'path': 'com/electronwill/night-config/toml/3.6.4/toml-3.6.4.jar', 'sha1': '51d6cefb2b55ee55ee26b16391212fb2c7dfb4f4', 'size': 31816, 'url': 'https://maven.minecraftforge.net/com/electronwill/night-config/toml/3.6.4/toml-3.6.4.jar', 'roles': ['runtime']}, {'path': 'org/apache/maven/maven-artifact/3.8.5/maven-artifact-3.8.5.jar', 'sha1': '4433f50c07debefaed0553bd0068f4f48d449313', 'size': 58077, 'url': 'https://maven.minecraftforge.net/org/apache/maven/maven-artifact/3.8.5/maven-artifact-3.8.5.jar', 'roles': ['runtime']}, {'path': 'net/jodah/typetools/0.6.3/typetools-0.6.3.jar', 'sha1': 'a01aaa6ddaea9ec07ec4f209487b7a46a526283a', 'size': 18281, 'url': 'https://maven.minecraftforge.net/net/jodah/typetools/0.6.3/typetools-0.6.3.jar', 'roles': ['runtime']}, {'path': 'net/minecraftforge/JarJarSelector/0.3.19/JarJarSelector-0.3.19.jar', 'sha1': '376cc9c8ea60720cf027c01fc033de915699801c', 'size': 17374, 'url': 'https://maven.minecraftforge.net/net/minecraftforge/JarJarSelector/0.3.19/JarJarSelector-0.3.19.jar', 'roles': ['runtime']}, {'path': 'net/minecraftforge/JarJarMetadata/0.3.19/JarJarMetadata-0.3.19.jar', 'sha1': '0083feaa9b770e6ac0e96ee4fc23fa89325c5fe2', 'size': 15895, 'url': 'https://maven.minecraftforge.net/net/minecraftforge/JarJarMetadata/0.3.19/JarJarMetadata-0.3.19.jar', 'roles': ['runtime']}, {'path': 'net/minecraftforge/fmlloader/1.20.1-47.4.32/fmlloader-1.20.1-47.4.32.jar', 'sha1': 'd2d684692aa76ffb33247171c64ec626ad80f1fc', 'size': 270956, 'url': 'https://maven.minecraftforge.net/net/minecraftforge/fmlloader/1.20.1-47.4.32/fmlloader-1.20.1-47.4.32.jar', 'roles': ['runtime', 'installer']}, {'path': 'net/minecraftforge/fmlcore/1.20.1-47.4.32/fmlcore-1.20.1-47.4.32.jar', 'sha1': '8b4addadcbb4e349c6ddbaad1bce5a3f3918f1f0', 'size': 118908, 'url': 'https://maven.minecraftforge.net/net/minecraftforge/fmlcore/1.20.1-47.4.32/fmlcore-1.20.1-47.4.32.jar', 'roles': ['installer']}, {'path': 'net/minecraftforge/javafmllanguage/1.20.1-47.4.32/javafmllanguage-1.20.1-47.4.32.jar', 'sha1': 'ca381894cd39dc555605207633aa0664a8c53a33', 'size': 16851, 'url': 'https://maven.minecraftforge.net/net/minecraftforge/javafmllanguage/1.20.1-47.4.32/javafmllanguage-1.20.1-47.4.32.jar', 'roles': ['installer']}]
+          def get(url):
+              return urllib.request.urlopen(urllib.request.Request(url,headers={'User-Agent':'ForgeLab-FML006/1.0'}),timeout=60).read()
+          manifest=json.loads(get('https://piston-meta.mojang.com/mc/game/version_manifest_v2.json'))
+          v=next(v for v in manifest['versions'] if v['id']=='1.20.1')
+          data=get(v['url'])
+          assert hashlib.sha1(data).hexdigest()==v['sha1']
+          metadata=json.loads(data)
+          want=['com.google.guava:guava:','com.google.guava:failureaccess:','com.google.code.gson:gson:','org.apache.commons:commons-lang3:','com.mojang:logging:','org.slf4j:slf4j-api:','org.apache.logging.log4j:log4j-slf4j2-impl:']
+          for lib in metadata['libraries']:
+              if any(lib['name'].startswith(k) for k in want):
+                  pins.append(lib['downloads']['artifact'])
+          assert all(any(p['path'].startswith(k) for p in pins) for k in ['com/google/guava/guava/','com/google/guava/failureaccess/','com/google/code/gson/gson/','org/apache/commons/commons-lang3/','com/mojang/logging/','org/slf4j/slf4j-api/'])
+          def fetch(pin):
+              data=get(pin['url'])
+              assert hashlib.sha1(data).hexdigest()==pin['sha1'] and len(data)==pin['size'],pin
+              assert zipfile.ZipFile(io.BytesIO(data)).testzip() is None
+              p=Path('out/libraries')/pin['path']; p.parent.mkdir(parents=True,exist_ok=True); p.write_bytes(data)
+              pin['sha256']=hashlib.sha256(data).hexdigest()
+              print('Verified',pin['path'],flush=True)
+          with concurrent.futures.ThreadPoolExecutor(max_workers=6) as pool:
+              list(pool.map(fetch,pins))
+          Path('out/pins.json').write_text(json.dumps(pins,indent=2))
+          # Corresponding source archives of the Forge LGPL jars; no game contents.
+          for p in pins:
+              if p['path'].startswith('net/minecraftforge/') and ('fmlloader/' in p['path'] or 'javafmllanguage/' in p['path'] or 'fmlcore/' in p['path'] or 'forgespi/' in p['path']):
+                  url=p['url'].removesuffix('.jar')+'-sources.jar'
+                  data=get(url)
+                  assert zipfile.ZipFile(io.BytesIO(data)).testzip() is None
+                  dst=Path('out/sources')/Path(url).name; dst.parent.mkdir(exist_ok=True); dst.write_bytes(data)
+                  print('Source',dst,hashlib.sha256(data).hexdigest(),flush=True)
+          PYTHON_SOURCE
+      - uses: actions/upload-artifact@v4
+        with:
+          name: fml006-open-source-libraries
+          path: out/
+          retention-days: 3
+          if-no-files-found: error
