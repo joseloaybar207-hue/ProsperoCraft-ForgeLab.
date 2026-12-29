@@ -1,0 +1,63 @@
+# Source-only compatibility investigation for the real 1.20.1 Java worker.
+# No game files, console files, accounts, or executable artifacts are collected.
+name: Minecraft worker 009 - inspect signed release relink inputs
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/minecraft-worker-009-relink-audit.yml'
+permissions:
+  contents: read
+jobs:
+  inspect:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    steps:
+      - name: Download the published upstream corresponding source kit
+        shell: bash
+        run: |
+          set -euo pipefail
+          curl -fL --retry 3 --max-time 400 'https://github.com/mateo-cogeanu/ProsperoCraft/releases/download/01.000.330/client330-openal-source-relink.zip' -o kit.zip
+          echo '94db14c56b525948642a635f06ea3eebc18ac47e78edf254d319c3506e90d538  kit.zip' | sha256sum -c -
+      - name: Identify worker link inputs and reproducible build commands
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p out
+          python3 - <<'PY'
+          import json, re, zipfile
+          from pathlib import Path, PurePosixPath
+          with zipfile.ZipFile("kit.zip") as z:
+              names = z.namelist()
+              assert all(not PurePosixPath(n).is_absolute() and '..' not in PurePosixPath(n).parts for n in names)
+              Path("out/archive-index.txt").write_text("\n".join(names)+"\n")
+              candidates=[]
+              for n in names:
+                  p=PurePosixPath(n)
+                  if n.endswith('/') or z.getinfo(n).file_size > 6_000_000:
+                      continue
+                  lower=n.lower()
+                  if ('java17' in lower or 'worker' in lower or 'lts' in lower or 'relink' in lower) and (
+                      p.name.startswith(('README','manifest','relink','build-','compile','audit')) or
+                      p.suffix in ('.rsp','.sh') or (p.suffix=='.json' and any(x in lower for x in ('build','audit','link','command','worker')))):
+                      if p.suffix.lower() not in ('.txt','.md','.py','.json','.rsp','.sh','.log'):
+                          continue
+                      try: data=z.read(n).decode('utf-8')
+                      except UnicodeDecodeError: continue
+                      candidates.append(n)
+                      out=Path("out/metadata")/n
+                      out.parent.mkdir(parents=True,exist_ok=True)
+                      out.write_text(data)
+              print("Archive entries:",len(names))
+              print("Worker and relink metadata files:")
+              print("\n".join(candidates[:180]))
+              print("Worker object names:")
+              print("\n".join(n for n in names if re.search(r'(java17|worker|consumer-331).*\.(o|a|rsp)$',n,re.I))[:20000])
+              Path("out/summary.json").write_text(json.dumps({"entries":len(names),"metadata_candidates":candidates,"release":"01.000.330","purpose":"Find exact official worker link objects and flags; not a compiled or console-tested fix"},indent=2))
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: minecraft-worker-009-relink-audit
+          path: out
+          retention-days: 2
