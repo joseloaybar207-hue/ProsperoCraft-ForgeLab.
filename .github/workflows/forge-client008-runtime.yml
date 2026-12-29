@@ -5,7 +5,7 @@
 # Signed LLVM 22 Ubuntu packages and the runner's matching Java 17 host JDK
 # may differ from upstream's exact host tool versions. Log the actual versions.
 # No executable artifact; only diagnostic logs and metadata are retained.
-name: Forge client 008 - expand actual game Java17 runtime
+name: Forge client 008 - preserve exact 339 runtime classes
 on:
   workflow_dispatch:
   push:
@@ -142,6 +142,37 @@ jobs:
           test -x .tools/native-sdk/ps5-payload-sdk/bin/prospero-clang++
           df -h .
 
+      - name: Extract the verified original worker class version metadata
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PYCODE'
+          import json, urllib.request, hashlib, zipfile
+          from pathlib import Path
+          def get(url):
+              return urllib.request.urlopen(urllib.request.Request(url, headers={'User-Agent':'ForgeLab-client008'}), timeout=90)
+          r=json.load(get('https://api.github.com/repos/mateo-cogeanu/ProsperoCraft/releases/latest'))
+          a=next(x for x in r['assets'] if x['name']=='PPSA99874.zip')
+          with get(a['browser_download_url']) as stream, open('release.zip','wb') as out:
+              while x:=stream.read(1024*1024): out.write(x)
+          assert hashlib.file_digest(open('release.zip','rb'),'sha256').hexdigest()=='c932312abc07fbb45e5b9e2369f6459dedcdfda4cacc6ae40a386f1fd3a64ec0'
+          with zipfile.ZipFile('release.zip') as z:
+              Path('official-modules').write_bytes(z.read('PPSA99874/assets/java17/lib/modules'))
+          PYCODE
+          "$BOOT_JDK/bin/jimage" extract --dir old-image official-modules
+          export ORIGINAL_VERSION_PROPS="$PWD/old-image/java.base/java/lang/VersionProps.class"
+          test -s "$ORIGINAL_VERSION_PROPS"
+          printf 'ORIGINAL_VERSION_PROPS=%s\n' "$ORIGINAL_VERSION_PROPS" >> "$GITHUB_ENV"
+          python3 - <<'PATCHPY'
+          from pathlib import Path
+          p=Path('runtime/Development/tools/java_lts.py')
+          s=p.read_text()
+          anchor="    with tempfile.TemporaryDirectory(prefix='lts-image-', dir=output) as folder:"
+          assert s.count(anchor)==1
+          s=s.replace(anchor, "    # Keep the original published version metadata with the unchanged native worker.\n    if major == 17 and os.environ.get('ORIGINAL_VERSION_PROPS'):\n        shutil.copy2(os.environ['ORIGINAL_VERSION_PROPS'], classes / 'java/lang/VersionProps.class')\n" + anchor)
+          p.write_text(s)
+          PATCHPY
+
       - name: Build and audit isolated Java17 target and Forge module image
         shell: bash
         working-directory: runtime/Development
@@ -169,28 +200,14 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p out
-          python3 - <<'PYCODE'
-          import json, urllib.request, hashlib, zipfile
-          from pathlib import Path
-          def get(url):
-              return urllib.request.urlopen(urllib.request.Request(url, headers={'User-Agent':'ForgeLab-client008'}), timeout=90)
-          r=json.load(get('https://api.github.com/repos/mateo-cogeanu/ProsperoCraft/releases/latest'))
-          a=next(x for x in r['assets'] if x['name']=='PPSA99874.zip')
-          with get(a['browser_download_url']) as stream, open('release.zip','wb') as out:
-              while x:=stream.read(1024*1024): out.write(x)
-          assert hashlib.file_digest(open('release.zip','rb'),'sha256').hexdigest()=='c932312abc07fbb45e5b9e2369f6459dedcdfda4cacc6ae40a386f1fd3a64ec0'
-          with zipfile.ZipFile('release.zip') as z:
-              Path('official-modules').write_bytes(z.read('PPSA99874/assets/java17/lib/modules'))
-          PYCODE
           old=official-modules
           new=runtime/Development/build/java-lts/17/boot-image/lib/modules
           "$BOOT_JDK/bin/jimage" list "$old" | grep '^Module:' > out/official-modules.txt
           "$BOOT_JDK/bin/jimage" list "$new" | grep '^Module:' > out/expanded-modules.txt
-          "$BOOT_JDK/bin/jimage" extract --dir old-image "$old"
           "$BOOT_JDK/bin/jimage" extract --dir new-image "$new"
           python3 - <<'PYCODE'
           from pathlib import Path
-          import hashlib, json
+          import hashlib, json, re
           old=Path('old-image')
           new=Path('new-image')
           oldmods={p.name for p in old.iterdir() if p.is_dir()}
@@ -199,6 +216,7 @@ jobs:
           assert oldmods | required <= newmods
           assert len(oldmods)==10
           mismatches=[]
+          metadata_diffs=[]
           checked=0
           # Only jlink's module descriptors and generated module tables may differ
           # when adding modules. Preserve all other working worker class bytes.
@@ -209,12 +227,20 @@ jobs:
                   continue
               q=new/relative
               if not q.is_file() or p.read_bytes()!=q.read_bytes():
-                  mismatches.append(str(relative))
+                  # Upstream jmod includes the javac build bookkeeping in the
+                  # root of these individual module directories. Never ignore
+                  # a class, nested resource, or any other difference.
+                  if len(relative.parts)==2 and re.fullmatch(r'_the\.'+re.escape(relative.parts[0])+r'(?:\.config_vardeps|\.vardeps|-server\.conf|_batch\.cmdline|_batch\.filelist)',p.name):
+                      metadata_diffs.append(str(relative))
+                  else:
+                      mismatches.append(str(relative))
               checked+=1
-          result={'official_modules':sorted(oldmods),'expanded_modules':sorted(newmods),'checked_entries':checked,'mismatches':mismatches,'scope':'runtime image only; no native worker, game or auth material; not yet installed or tested'}
+          result={'official_modules':sorted(oldmods),'expanded_modules':sorted(newmods),'checked_entries':checked,'mismatches':mismatches,'compiler_metadata_differences':metadata_diffs,'scope':'runtime image only; no native worker, game or auth material; not yet installed or tested'}
           Path('out/compatibility.json').write_text(json.dumps(result,indent=2))
           print('ORIGINAL ENTRIES CHECKED',checked,'MISMATCHES',len(mismatches))
+          print('Excluded compiler bookkeeping differences',len(metadata_diffs))
           print(mismatches[:30])
+          assert (old/'java.base/java/lang/VersionProps.class').read_bytes()==(new/'java.base/java/lang/VersionProps.class').read_bytes()
           assert not mismatches, 'Refuse to label the new class image compatible: original runtime entries differ'
           PYCODE
           cp "$new" out/modules
