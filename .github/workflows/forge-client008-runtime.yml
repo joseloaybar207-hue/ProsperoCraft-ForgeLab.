@@ -151,9 +151,7 @@ jobs:
           from pathlib import Path
           def get(url):
               return urllib.request.urlopen(urllib.request.Request(url, headers={'User-Agent':'ForgeLab-client008'}), timeout=90)
-          r=json.load(get('https://api.github.com/repos/mateo-cogeanu/ProsperoCraft/releases/latest'))
-          a=next(x for x in r['assets'] if x['name']=='PPSA99874.zip')
-          with get(a['browser_download_url']) as stream, open('release.zip','wb') as out:
+          with get('https://github.com/mateo-cogeanu/ProsperoCraft/releases/download/01.000.339/PPSA99874.zip') as stream, open('release.zip','wb') as out:
               while x:=stream.read(1024*1024): out.write(x)
           assert hashlib.file_digest(open('release.zip','rb'),'sha256').hexdigest()=='c932312abc07fbb45e5b9e2369f6459dedcdfda4cacc6ae40a386f1fd3a64ec0'
           with zipfile.ZipFile('release.zip') as z:
