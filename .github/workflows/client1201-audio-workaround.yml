@@ -26,9 +26,7 @@ jobs:
               data=get(url).read()
               assert len(data)==size and hashlib.sha1(data).hexdigest()==sha1, path
               Path(path).write_bytes(data)
-          r=json.load(get('https://api.github.com/repos/mateo-cogeanu/ProsperoCraft/releases/latest'))
-          asset=next(a for a in r['assets'] if a['name']=='PPSA99874.zip')
-          with get(asset['browser_download_url']) as stream, open('release.zip','wb') as out:
+          with get('https://github.com/mateo-cogeanu/ProsperoCraft/releases/download/01.000.339/PPSA99874.zip') as stream, open('release.zip','wb') as out:
               while data:=stream.read(1024*1024): out.write(data)
           assert hashlib.file_digest(open('release.zip','rb'),'sha256').hexdigest()=='c932312abc07fbb45e5b9e2369f6459dedcdfda4cacc6ae40a386f1fd3a64ec0'
           with zipfile.ZipFile('release.zip') as z:
